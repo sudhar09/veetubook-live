@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VeetuBook activity monitor</title>
+<style>
+:root{font:16px system-ui;color:#291c21;background:#fcf7f9}body{max-width:60rem;margin:auto;padding:1rem}h1,h2{color:#641833}section,form{background:white;border:1px solid #f0e0e5;border-radius:.75rem;padding:1rem;margin:1rem 0;overflow:auto}label{display:block;margin:.65rem 0}input,button{font:inherit;padding:.6rem;border:1px solid #d8b2bf;border-radius:.4rem}button{background:#8b2446;color:white;cursor:pointer}table{width:100%;border-collapse:collapse;text-align:left}td,th{padding:.6rem;border-bottom:1px solid #f0e0e5}td{overflow-wrap:anywhere}tr button{font-size:.8rem}small{color:#64545b}#report[hidden]{display:none}
+</style>
+<h1>VeetuBook activity monitor</h1>
+<form id="login"><label>Monitor email <input name="email" type="email" autocomplete="username" required></label>
+<label>Passcode <input name="password" type="password" autocomplete="current-password" required></label>
+<button>Sign in</button> <small role="status" id="status"></small></form>
+<main id="report" hidden>
+<button id="signout">Lock monitor</button> <small id="connection"></small>
+<section><h2>Active installations</h2><div id="users"></div></section>
+<section><h2>Activity timeline</h2><button id="all">All installations</button><div id="timeline"></div></section>
+<section><h2>Scans by bill type</h2><div id="scans"></div></section>
+<section><h2>Most compared staples and retailers</h2><div id="top"></div></section>
+<section><h2>Security flags</h2><div id="flags"></div></section>
+</main>
+<script id="monitor-config" type="application/json">{"url":"https://spzpylpzyjodbwofkbss.supabase.com","key":""}</script>
+<script type="module">
+const node = id => document.getElementById(id);
+const login = node('login');
+let config, session, socket, timer, heartbeat, refreshTimer, selected;
+let generation = 0;
+const date = new Intl.DateTimeFormat('en-IN',{dateStyle:'medium',timeStyle:'short',timeZone:'Asia/Kolkata'});
+const time = value => value ? date.format(new Date(value)) : '—';
+function table(id, heads, rows) {
+  const element = document.createElement('table');
+  const header = element.createTHead().insertRow();
+  for (const name of heads) {
+    const th = document.createElement('th'); th.textContent = name; header.append(th);
+  }
+  const body = element.createTBody();
+  for (const row of rows) for (const [index, value] of row.entries()) {
+    const cell = (index ? body.rows[body.rows.length-1] : body.insertRow()).insertCell();
+    if (value instanceof HTMLElement) cell.append(value); else cell.textContent = value ?? '—';
+  }
+  node(id).replaceChildren(rows.length ? element : document.createTextNode('No activity recorded.'));
+}
+async function api(path, options = {}) {
+  const response = await fetch(config.url.replace(/\/$/,'') + path, {
+    ...options,
+    headers: { apikey:config.key, ...(session && {Authorization:'Bearer '+session.access_token}), ...options.headers },
+  });
+  if (!response.ok) throw Error('The monitor request failed ('+response.status+').');
+  return response.json();
+}
+function tally(events, field) {
+  const counts = new Map();
+  for (const event of events) {
+    const value = field(event);
+    if (value) counts.set(value,(counts.get(value) ?? 0)+1);
+  }
+  return [...counts].sort((a,b)=>b[1]-a[1]).slice(0,10);
+}
+async function refresh() {
+  const revision = generation;
+  try {
+    const [users, events] = await Promise.all([
+      api('/rest/v1/user_profiles_telemetry?select=*&order=last_seen_at.desc&limit=250'),
+      api('/rest/v1/user_activity_events?select=*&order=created_at.desc&limit=1000'
+        +(selected?'&user_uuid=eq.'+encodeURIComponent(selected):'')),
+    ]);
+    if (!session || revision !== generation) return;
+    table('users',['Installation','PIN','Last seen','Scans'],users.map(user=>{
+      const button=document.createElement('button'); button.textContent=user.user_uuid;
+      button.onclick=()=>{selected=user.user_uuid;refresh()}; return [button,user.pincode,time(user.last_seen_at),user.total_scans];
+    }));
+    table('timeline',['Time','Installation','Event','Bill type','OCR stage'],events.slice(0,100).map(e=>[time(e.created_at),e.user_uuid,e.event_name,e.bill_type,e.ocr_stage]));
+    const scanGroups = new Map();
+    for (const event of events.filter(e=>e.event_name==='scan_completed')) {
+      const key=event.bill_type??'Unknown';
+      const group=scanGroups.get(key)??{total:0,extracted:0,checked:0};
+      group.total++; if(event.metadata?.success)group.extracted++; if(event.math_reconciled===true)group.checked++; scanGroups.set(key,group);
+    }
+    table('scans',['Bill type','Completed','Extracted','Math reconciled'],[...scanGroups].map(([type,g])=>[type,g.total,g.extracted,g.checked]));
+    table('top',['Type','Item','Count'],[
+      ...tally(events.filter(e=>e.event_name==='price_compared'),e=>e.metadata?.product_slug).map(row=>['Staple',...row]),
+      ...tally(events.filter(e=>e.event_name==='retailer_clicked'),e=>e.retailer_name).map(row=>['Retailer',...row]),
+    ]);
+    table('flags',['Time','Installation','Flag'],events.filter(e=>e.event_name==='security_flag').slice(0,50).map(e=>[time(e.created_at),e.user_uuid,e.metadata?.flag]));
+  } catch(error) { if(session) node('connection').textContent=error.message; }
+}
+function realtime() {
+  const endpoint = new URL('/realtime/v1/websocket', config.url);
+  endpoint.protocol = 'wss:';
+  endpoint.search = new URLSearchParams({apikey:config.key,vsn:'1.0.0'}).toString();
+  socket = new WebSocket(endpoint);
+  socket.onopen = () => {
+    socket.send(JSON.stringify({topic:'realtime:veetubook-monitor',event:'phx_join',ref:'1',payload:{
+      access_token:session.access_token,config:{postgres_changes:[{event:'INSERT',schema:'public',table:'user_activity_events'}]}
+    }}));
+    heartbeat=setInterval(()=>{if(socket.readyState===1)socket.send(JSON.stringify({topic:'phoenix',event:'heartbeat',ref:String(Date.now()),payload:{}}))},25000);
+  };
+  socket.onmessage = message => {
+    const data=JSON.parse(message.data);
+    if(data.event==='postgres_changes'){clearTimeout(refreshTimer);refreshTimer=setTimeout(refresh,500)}
+    if(data.event==='phx_reply'&&data.ref==='1'&&data.payload?.status==='ok') node('connection').textContent='Live';
+  };
+  socket.onclose = () => {clearInterval(heartbeat);if(session)node('connection').textContent='Polling every 30 seconds'};
+}
+function lock() {
+  generation++; session=undefined; selected=undefined;
+  clearInterval(timer);clearInterval(heartbeat);clearTimeout(refreshTimer);socket?.close();
+  for(const id of ['users','timeline','scans','top','flags']) node(id).replaceChildren();
+  login.hidden=false;node('report').hidden=true;
+}
+node('signout').onclick=lock;
+node('all').onclick=()=>{selected=undefined;refresh()};
+login.onsubmit=async event=>{
+  event.preventDefault();
+  const values=new FormData(login);login.querySelector('button').disabled=true;
+  try{
+    config=JSON.parse(node('monitor-config').textContent);
+    if(!/^https:\/\//.test(config.url)||!config.key)throw Error('The monitor endpoint is not configured.');
+    session=await api('/auth/v1/token?grant_type=password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({
+      email:values.get('email'),password:values.get('password'),
+    })});
+    if(session.user?.app_metadata?.veetubook_monitor!==true&&session.user?.app_metadata?.veetubook_monitor!=='true') throw Error('This account has no monitor access.');
+    login.reset();login.hidden=true;node('report').hidden=false;node('status').textContent='';
+    node('connection').textContent='Connecting';await refresh();realtime();timer=setInterval(refresh,30000);
+  }catch(error){lock();node('status').textContent=error.message}
+  finally{login.querySelector('button').disabled=false}
+};
+</script>
+</html>
